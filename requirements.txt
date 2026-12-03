@@ -1,0 +1,6 @@
+fastapi
+uvicorn
+openai
+httpx
+apscheduler>=3.10,<4
+pydantic
