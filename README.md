@@ -82,3 +82,44 @@ curl -sS -X POST "http://127.0.0.1:${PORT}/ingest" \
 # 2. 手动触发一次脱水汇总（若在工作日高峰时段调试可加 ?force=true）
 curl -sS -X POST "http://127.0.0.1:${PORT}/digest/run?force=true" -H "x-token: $TOKEN"
 ```
+
+---
+
+## 本地只读消息采集配置
+
+云端服务本身不直接登录即时通讯账号，可通过以下任一方式将群消息只读送入 `POST /ingest`：
+
+### 方式一：使用自带只读归档适配器（`collector.py`）
+
+适用于已有本地 SQLite 归档目录与用户自行导出密钥映射文件（`all_keys.json`）的场景：
+
+```powershell
+# 1. 安装采集端依赖（本地运行，无需装到云端 VPS）
+pip install -r collector-requirements.txt
+
+# 2. 在本地 .env 填写对应配置
+# - INGEST_TOKEN=<与服务端一致的密钥>
+# - WX_FW_URL=http://127.0.0.1:<PORT>   # 或填写服务端公网地址
+# - WX_KEYS_FILE=<你的 all_keys.json 路径>
+# - WX_DB_DIR=<可选：本地归档 db_storage 路径，留空自动探测>
+# 若走加密 SSH 隧道（无需公网开放服务端口），额外填写：
+# - WX_SSH_HOST=<你的 ~/.ssh/config 主机别名>
+# - WX_FW_PORT=<服务端监听端口>
+# - WX_SSH_LOCAL_PORT=<本地隧道端口>
+
+# 3. 本地试跑校验（不推送云端，可加 --stats-only 仅输出条数）
+python collector.py --dry-run --no-wait --stats-only
+
+# 4. 启动持续增量同步（每 60 秒热拉取 /api/groups 监控名单并同步新消息）
+powershell -ExecutionPolicy Bypass -File .\start_collector.ps1
+# 若已配置公网 WX_FW_URL 无需 SSH 隧道，也可直接运行：
+# python collector.py --interval 60
+```
+
+### 方式二：接入自定义采集端 / 移动端通知转发
+
+任意客户端（桌面自动化、安卓通知监听或 Webhook）只需定期向以下接口提交 JSON 数组即可接入全部脱水、留证与日报流程：
+
+- **拉取监控群名单**：`GET <服务地址>/api/groups`（Header: `x-token: <INGEST_TOKEN>`）
+- **上报群消息**：`POST <服务地址>/ingest`（Header: `x-token: <INGEST_TOKEN>`）
+  - 字段：`group_name`、`sender`、`msg_type`（`text` / `image` / `file` / `forward` / `link` / `voice` / `video` / `miniprogram`）、`content`、`ts`、`at_me`（`bool`）、`at_all`（可选 `bool`）。
