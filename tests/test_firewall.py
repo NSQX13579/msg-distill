@@ -620,6 +620,77 @@ class FirewallTests(unittest.TestCase):
         self.assertNotIn("答辩顺序.pdf", first_user_prompt)
         self.assertIn("答辩顺序.pdf", second_user_prompt)
 
+    def test_collector_pat_ignored_and_chatroom_protobuf_parsed(self):
+        import collector
+
+        # 1. Pat message (appmsg type=62) must be ignored
+        pat_xml = '<msg><appmsg><type>62</type><title>"同学A" 拍了拍 "老师"</title></appmsg></msg>'
+        _, mtype, content, at_me, at_all = collector.parse_message(49, pat_xml, "", "wxid_me")
+        self.assertEqual(mtype, "ignore")
+        self.assertEqual(content, "")
+        self.assertFalse(at_me)
+        self.assertFalse(at_all)
+
+        # 2. Protobuf chat_room.ext_buffer parses wxid -> group card display name
+        def _ld(fn: int, data: bytes) -> bytes:
+            return bytes([(fn << 3) | 2, len(data)]) + data
+
+        entry1 = _ld(1, b"wxid_teacher1") + _ld(2, "邓老师".encode("utf-8"))
+        entry2 = _ld(1, b"wxid_stu2") + _ld(2, "张三".encode("utf-8"))
+        ext_buf = _ld(1, entry1) + _ld(1, entry2)
+        parsed = collector.parse_chatroom_ext_buffer(ext_buf)
+        self.assertEqual(parsed, {"wxid_teacher1": "邓老师", "wxid_stu2": "张三"})
+
+    @patch("firewall.smtplib.SMTP_SSL", FakeSMTPSSL)
+    @patch("firewall.call_llm_json")
+    def test_digest_merged_ids_cover_never_drop_without_fallback(self, mock_llm):
+        # Two consecutive VIP messages merged into one tier_2 item via merged_ids
+        self.client.post(
+            "/ingest",
+            json=[
+                {
+                    "group_name": "示例班级群",
+                    "sender": "辅导员",
+                    "msg_type": "text",
+                    "content": "下周一之前把报告PDF传雨课堂",
+                    "ts": 1700002000,
+                    "at_me": False,
+                },
+                {
+                    "group_name": "示例班级群",
+                    "sender": "辅导员",
+                    "msg_type": "text",
+                    "content": "截止日期已经修改了 大家可以上传了",
+                    "ts": 1700002060,
+                    "at_me": False,
+                },
+            ],
+            headers={"x-token": self.token},
+        )
+
+        mock_llm.return_value = {
+            "tier_3": [],
+            "tier_2": [
+                {
+                    "id": 1,
+                    "merged_ids": [1, 2],
+                    "group_name": "示例班级群",
+                    "sender": "辅导员",
+                    "deadline": "已调整开放上传",
+                    "action": "将报告转PDF上传雨课堂",
+                    "attachment": "雨课堂",
+                    "line": "[已调整开放上传] + [将报告转PDF上传雨课堂] + [雨课堂]",
+                }
+            ],
+            "dropped_ids": [],
+        }
+
+        r = self.client.post("/digest/run", headers={"x-token": self.token})
+        self.assertEqual(r.status_code, 200)
+        data = r.json()
+        self.assertEqual(len(data["tier_2"]), 1)
+        self.assertEqual(data["fallback_items"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

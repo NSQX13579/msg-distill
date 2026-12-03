@@ -186,6 +186,64 @@ def maybe_decompress(val: Any, ct: Any) -> str:
     return data.decode("utf-8", errors="replace")
 
 
+def _read_varint(buf: bytes, pos: int) -> tuple[int, int]:
+    val = 0
+    shift = 0
+    while pos < len(buf):
+        b = buf[pos]
+        pos += 1
+        val |= (b & 0x7F) << shift
+        if not (b & 0x80):
+            return val, pos
+        shift += 7
+    raise ValueError("Truncated varint")
+
+
+def parse_chatroom_ext_buffer(buf: Any) -> dict[str, str]:
+    """Extract {wxid: group_display_name} from WeChat 4.x chat_room.ext_buffer protobuf."""
+    if not isinstance(buf, (bytes, bytearray, memoryview)) or not buf:
+        return {}
+    raw = bytes(buf)
+    members: dict[str, str] = {}
+    pos = 0
+    try:
+        while pos < len(raw):
+            tag, pos = _read_varint(raw, pos)
+            fn, wt = tag >> 3, tag & 7
+            if wt == 2:
+                ln, pos = _read_varint(raw, pos)
+                chunk = raw[pos : pos + ln]
+                pos += ln
+                if fn == 1:
+                    p2 = 0
+                    wxid = ""
+                    disp = ""
+                    while p2 < len(chunk):
+                        t2, p2 = _read_varint(chunk, p2)
+                        f2, w2 = t2 >> 3, t2 & 7
+                        if w2 == 2:
+                            l2, p2 = _read_varint(chunk, p2)
+                            sub = chunk[p2 : p2 + l2]
+                            p2 += l2
+                            if f2 == 1:
+                                wxid = sub.decode("utf-8", errors="ignore").strip()
+                            elif f2 == 2:
+                                disp = sub.decode("utf-8", errors="ignore").strip()
+                        elif w2 == 0:
+                            _, p2 = _read_varint(chunk, p2)
+                        else:
+                            break
+                    if wxid and disp:
+                        members[wxid] = disp
+            elif wt == 0:
+                _, pos = _read_varint(raw, pos)
+            else:
+                break
+    except Exception:
+        return members
+    return members
+
+
 def parse_message(
     local_type: int, raw_text: str, source_xml: str, my_wxid: str
 ) -> tuple[str, str, str, bool, bool]:
@@ -233,12 +291,18 @@ def parse_message(
                     elif atype == "5":
                         url = (app_el.findtext("url") or "").strip()
                         msg_type, content = "link", f"[链接] {title} {url}".strip()
+                    elif atype == "62":
+                        msg_type, content = "ignore", ""
                     elif title:
                         content = f"[附件:{atype}] {title}"
             except Exception:
                 pass
     elif base_type == 10000:
-        msg_type, content = "text", re.sub(r"<[^>]+>", "", body).strip()
+        cleaned = re.sub(r"<[^>]+>", "", body).strip()
+        if "拍了拍" in cleaned:
+            msg_type, content = "ignore", ""
+        else:
+            msg_type, content = "text", cleaned
 
     at_me = False
     at_all = False
@@ -298,19 +362,42 @@ def sync_once(
         contact_plain = tmp_dir / "contact.db"
         decrypt_db_with_wal(contact_src, contact_key, contact_plain)
 
-        contacts: dict[str, str] = {}
+        remark_map: dict[str, str] = {}
+        nick_map: dict[str, str] = {}
         target_rooms: dict[str, str] = {}
+        room_members: dict[str, dict[str, str]] = {}
         with closing(sqlite3.connect(contact_plain)) as conn:
             for uname, remark, nick, alias in conn.execute(
                 "SELECT username, remark, nick_name, alias FROM contact"
             ):
-                display = (remark or nick or alias or uname or "").strip()
-                contacts[uname] = display
-                if uname and uname.endswith("@chatroom"):
+                if not uname:
+                    continue
+                if remark and remark.strip():
+                    remark_map[uname] = remark.strip()
+                fallback = (nick or alias or uname).strip()
+                if fallback:
+                    nick_map[uname] = fallback
+                display = remark_map.get(uname) or fallback
+                if uname.endswith("@chatroom"):
                     for w in watched:
                         if w == display or w in display:
                             target_rooms[uname] = display
                             break
+
+            if target_rooms:
+                c_tables = {
+                    r[0]
+                    for r in conn.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table'"
+                    )
+                }
+                if "chat_room" in c_tables:
+                    placeholders = ",".join("?" for _ in target_rooms)
+                    for room_uname, ext_buf in conn.execute(
+                        f"SELECT username, ext_buffer FROM chat_room WHERE username IN ({placeholders})",
+                        list(target_rooms.keys()),
+                    ):
+                        room_members[room_uname] = parse_chatroom_ext_buffer(ext_buf)
 
         if not target_rooms:
             print(f"[{datetime.now().strftime('%H:%M:%S')}] 未在 contact.db 中匹配到群聊：{watched}")
@@ -356,11 +443,17 @@ def sync_once(
                         inline_wxid, msg_type, content, at_me, at_all = parse_message(
                             ltype or 1, raw_text, source_xml, my_wxid
                         )
-                        if not content:
+                        if not content or msg_type == "ignore":
                             continue
 
                         sender_wxid = name2id.get(rsid, "") or inline_wxid
-                        sender_name = contacts.get(sender_wxid, sender_wxid or "未知成员")
+                        sender_name = (
+                            remark_map.get(sender_wxid)
+                            or room_members.get(room_id, {}).get(sender_wxid)
+                            or nick_map.get(sender_wxid)
+                            or sender_wxid
+                            or "未知成员"
+                        )
                         ts_str = datetime.fromtimestamp(ctime).strftime("%Y-%m-%d %H:%M:%S")
                         collected.append(
                             {

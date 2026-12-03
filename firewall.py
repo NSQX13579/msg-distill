@@ -804,16 +804,16 @@ def run_daily_digest(force: bool = False) -> dict[str, Any]:
             "分级标准：\n"
             "1. tier_3（高风险/越界/强制/单独@我）：涉及违纪处分通报、强制全员签字、必须本人到场或明确点名 @我(at_me=true) 的硬性要求。\n"
             "2. tier_2（普通事务通知/待办）：压缩为严格的单行客观指令 `[截止时间] + [具体动作] + [文件/链接]`（无文件则写无）。\n"
-            "3. dropped_ids（纯噪音水群）：如'收到'、'谢谢老师'、寒暄祝福、表情包闲聊等无实质任务信息消息的 id 列表。\n"
-            "重要判别规则：群聊中常有人滥用 @所有人（at_all=true），@所有人 不代表高优先级或强制要求！"
-            "请无视 @所有人 的形式，仅看正文客观内容：若只是寒暄/废话/无明确动作，照常放入 dropped_ids；"
-            "若确有事务待办，按客观程度放入 tier_2 或 tier_3。\n"
-            "注意：不要遗漏关键人(is_vip=true)、非纯文本(is_non_text=true)或单独 @我(at_me=true) 的重要消息。\n"
+            "3. dropped_ids（纯噪音水群）：如'收到'、'谢谢老师'、拍一拍、寒暄祝福、表情包闲聊等无实质任务信息消息的 id 列表。\n"
+            "重要判别与合并规则：\n"
+            "- 群聊中常有人滥用 @所有人（at_all=true），@所有人 不代表高优先级或强制要求！请无视 @所有人 的形式，仅看正文客观内容：若只是寒暄/废话/无明确动作，照常放入 dropped_ids；若确有事务待办，按客观程度放入 tier_2 或 tier_3。\n"
+            "- 同群同一发送人对同一件事的连续补充或更正（例如先发长通知，后补一句“截止日期已经修改了，大家可以上传了”），请**合并成 1 条**放在 tier_2（或 tier_3），并在该条目里附上 `\"merged_ids\": [相关id列表]`，不要拆成两条重复待办！\n"
+            "- 注意：不要遗漏关键人(is_vip=true)、非纯文本(is_non_text=true)或单独 @我(at_me=true) 的重要消息。\n"
             "必须只输出严格 JSON 对象，格式如下：\n"
             "{\n"
-            '  "tier_3": [{"id": 1, "group_name": "...", "sender": "...", "deadline": "...", "action": "...", "attachment": "...", "summary": "..."}],\n'
-            '  "tier_2": [{"id": 2, "group_name": "...", "sender": "...", "deadline": "...", "action": "...", "attachment": "...", "line": "[截止时间] + [具体动作] + [文件/链接]"}],\n'
-            '  "dropped_ids": [3, 4]\n'
+            '  "tier_3": [{"id": 1, "merged_ids": [1], "group_name": "...", "sender": "...", "deadline": "...", "action": "...", "attachment": "...", "summary": "..."}],\n'
+            '  "tier_2": [{"id": 2, "merged_ids": [2, 3], "group_name": "...", "sender": "...", "deadline": "...", "action": "...", "attachment": "...", "line": "[截止时间] + [具体动作] + [文件/链接]"}],\n'
+            '  "dropped_ids": [4, 5]\n'
             "}"
         )
 
@@ -843,13 +843,22 @@ def run_daily_digest(force: bool = False) -> dict[str, Any]:
         tier_2: list[dict[str, Any]] = []
         covered_ids: set[int] = set()
 
-        for item in raw_tier_3:
-            if not isinstance(item, dict):
-                continue
-            mid = _safe_int(item.get("id"))
+        def _mark_covered(item_obj: dict[str, Any]) -> tuple[Optional[int], Optional[dict[str, Any]]]:
+            mid = _safe_int(item_obj.get("id"))
             src = by_id.get(mid) if mid is not None else None
             if mid is not None and src is not None:
                 covered_ids.add(mid)
+            if isinstance(item_obj.get("merged_ids"), list):
+                for extra_raw in item_obj["merged_ids"]:
+                    extra_id = _safe_int(extra_raw)
+                    if extra_id is not None and extra_id in by_id:
+                        covered_ids.add(extra_id)
+            return mid, src
+
+        for item in raw_tier_3:
+            if not isinstance(item, dict):
+                continue
+            mid, src = _mark_covered(item)
             normalized_item = {
                 "id": mid,
                 "group_name": str(item.get("group_name") or (src["group_name"] if src else "")),
@@ -864,10 +873,7 @@ def run_daily_digest(force: bool = False) -> dict[str, Any]:
         for item in raw_tier_2:
             if not isinstance(item, dict):
                 continue
-            mid = _safe_int(item.get("id"))
-            src = by_id.get(mid) if mid is not None else None
-            if mid is not None and src is not None:
-                covered_ids.add(mid)
+            mid, src = _mark_covered(item)
             deadline = str(item.get("deadline") or "").strip()
             action = str(item.get("action") or "").strip()
             attachment = str(item.get("attachment") or "无").strip()
